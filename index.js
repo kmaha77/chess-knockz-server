@@ -565,12 +565,23 @@ app.post('/api/auth/register', async (request, response) => {
   await saveStore();
   response.status(201).json({ token: signToken(player.id), player: publicPlayer(player), account: { email, country, chessLevel, emailVerified: false } });
 });
-app.post('/api/auth/login', async (request, response) => {
-  if (!authRateLimit(request, response)) return;
-  const email = normalizeEmail(request.body?.email);
-  const player = Object.values(store.players).find(item => item.email === email);
-  if (!player || !(await verifyPassword(request.body?.password || '', player))) return response.status(401).json({ error: 'Email or password is incorrect.' });
-  response.json({ token: signToken(player.id), player: publicPlayer(player), account: { email: player.email, country: player.country || '', chessLevel: player.chessLevel || 'Beginner', emailVerified: Boolean(player.emailVerified) } });
+app.patch('/api/me', authHttp, async (request, response) => {
+  const name = cleanName(request.body?.name);
+  if (name.length < 2) return response.status(400).json({ error: 'Player name must contain at least two characters.' });
+  request.player.name = name;
+  if (request.body?.country !== undefined) {
+    request.player.country = String(request.body.country).trim().slice(0, 56);
+  }
+  if (request.body?.chessLevel !== undefined) {
+    request.player.chessLevel = String(request.body.chessLevel).trim().slice(0, 24);
+  }
+  if (Number.isFinite(Number(request.body?.elo)) && (request.player.gamesPlayed || 0) === 0) {
+    const startElo = Math.max(400, Math.min(2000, Math.round(Number(request.body.elo))));
+    request.player.rating = startElo;
+  }
+  request.player.updatedAt = new Date().toISOString();
+  await saveStore();
+  response.json({ player: publicPlayer(request.player) });
 });
 app.post('/api/auth/logout', authHttp, async (request, response) => {
   request.player.authVersion = (request.player.authVersion || 0) + 1;
@@ -597,10 +608,23 @@ app.get('/api/leaderboard', (_request, response) => {
   const players = Object.values(store.players).sort((a, b) => b.rating - a.rating || b.wins - a.wins).slice(0, 50).map((player, index) => ({ rank: index + 1, ...publicPlayer(player) }));
   response.json({ players });
 });
-app.get('/api/matches', authHttp, (request, response) => {
-  const limit = Math.min(50, Math.max(1, Number(request.query.limit) || 20));
-  const matches = store.matches.filter(match => match.white?.id === request.playerId || match.black?.id === request.playerId).slice(-limit).reverse();
-  response.json({ matches });
+app.patch('/api/me', authHttp, async (request, response) => {
+  const name = cleanName(request.body?.name);
+  if (name.length < 2) return response.status(400).json({ error: 'Player name must contain at least two characters.' });
+  request.player.name = name;
+  if (request.body?.country !== undefined) {
+    request.player.country = String(request.body.country).trim().slice(0, 56);
+  }
+  if (request.body?.chessLevel !== undefined) {
+    request.player.chessLevel = String(request.body.chessLevel).trim().slice(0, 24);
+  }
+  if (Number.isFinite(Number(request.body?.elo)) && (request.player.gamesPlayed || 0) === 0) {
+    const startElo = Math.max(400, Math.min(2000, Math.round(Number(request.body.elo))));
+    request.player.rating = startElo;
+  }
+  request.player.updatedAt = new Date().toISOString();
+  await saveStore();
+  response.json({ player: publicPlayer(request.player) });
 });
 
 const httpServer = createServer(app);
