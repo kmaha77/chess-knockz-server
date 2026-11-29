@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { Server } from 'socket.io';
 import { Client as PgClient } from 'pg';
 import { Chess } from 'chess.js';
-import { calculateEloChanges, getRatingDivision, getRankedXpReward, DAILY_RANKED_XP_GAME_LIMIT } from '../shared/progression.js';
+import { calculateEloChanges, getRatingDivision, getRankedXpReward, DAILY_RANKED_XP_GAME_LIMIT } from './progression.js';
 import {
   createHash, createHmac, randomBytes, randomUUID, timingSafeEqual, scrypt as scryptCallback
 } from 'node:crypto';
