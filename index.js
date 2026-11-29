@@ -8,7 +8,7 @@ import {
   createHash, createHmac, randomBytes, randomUUID, timingSafeEqual, scrypt as scryptCallback
 } from 'node:crypto';
 import { chmod, copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 const scrypt = promisify(scryptCallback);
 
@@ -139,7 +139,6 @@ async function connectDatabase() {
 
 function saveStore() {
   const snapshot = JSON.stringify(store);
-  // Keep writes ordered, but let a later write recover after an earlier storage error.
   saveQueue = saveQueue.catch(() => {}).then(async () => {
     if (databaseClient) {
       await databaseClient.query(`INSERT INTO chess_knockz_state (id, state, updated_at)
@@ -173,22 +172,22 @@ async function loadStore() {
     await mkdir(dataDirectory, { recursive: true });
     try {
       parsed = JSON.parse(await readFile(storeFile, 'utf8'));
-    if (!validStore(parsed)) throw new Error('Unsupported multiplayer store schema. Preserve the existing data file and migrate it before starting.');
-  } catch (error) {
-    primaryError = error;
-    try {
-      const recovered = JSON.parse(await readFile(backupFile, 'utf8'));
-      if (!validStore(recovered)) throw new Error('The multiplayer backup has an unsupported schema.');
-      parsed = recovered;
-      const corruptFile = `${storeFile}.corrupt-${Date.now()}`;
-      try { await rename(storeFile, corruptFile); } catch (renameError) { if (renameError.code !== 'ENOENT') throw renameError; }
-      await copyFile(backupFile, storeFile);
-      await chmod(storeFile, 0o600);
-      console.error('Recovered multiplayer data from the last atomic backup. Inspect the preserved corrupt file before deleting it.');
-    } catch (backupError) {
-      if (primaryError.code !== 'ENOENT' || backupError.code !== 'ENOENT') {
-        throw new Error(`Cannot load multiplayer data. Primary store: ${primaryError.message}; backup: ${backupError.message}`);
-      }
+      if (!validStore(parsed)) throw new Error('Unsupported multiplayer store schema. Preserve the existing data file and migrate it before starting.');
+    } catch (error) {
+      primaryError = error;
+      try {
+        const recovered = JSON.parse(await readFile(backupFile, 'utf8'));
+        if (!validStore(recovered)) throw new Error('The multiplayer backup has an unsupported schema.');
+        parsed = recovered;
+        const corruptFile = `${storeFile}.corrupt-${Date.now()}`;
+        try { await rename(storeFile, corruptFile); } catch (renameError) { if (renameError.code !== 'ENOENT') throw renameError; }
+        await copyFile(backupFile, storeFile);
+        await chmod(storeFile, 0o600);
+        console.error('Recovered multiplayer data from the last atomic backup. Inspect the preserved corrupt file before deleting it.');
+      } catch (backupError) {
+        if (primaryError.code !== 'ENOENT' || backupError.code !== 'ENOENT') {
+          throw new Error(`Cannot load multiplayer data. Primary store: ${primaryError.message}; backup: ${backupError.message}`);
+        }
       }
     }
   }
@@ -198,7 +197,6 @@ async function loadStore() {
     await saveStore();
   }
 
-  // Add progression fields to existing v0.5.1 player records without discarding ratings or history.
   let migratedPlayers = false;
   for (const player of Object.values(store.players)) {
     if (!Number.isFinite(player.rating)) { player.rating = 800; migratedPlayers = true; }
@@ -393,7 +391,6 @@ async function finishRoom(room, { winnerColor = null, result = 'Draw', terminati
     if (outcome === 'draw') player.draws += 1;
     else if (outcome === 'win') player.wins += 1;
     else player.losses += 1;
-    // Only public ranked games grant ranked XP. Private friend games remain unranked and unrewarded.
     rankedXpAwards[seat.id] = room.rated ? awardRankedXp(player, outcome) : 0;
     player.updatedAt = new Date().toISOString();
   }
@@ -417,7 +414,6 @@ async function finishRoom(room, { winnerColor = null, result = 'Draw', terminati
     const player = getPlayer(seat.id);
     if (player) playerStats[seat.id] = getPlayerStatsSnapshot(player);
   }
-  // Deliver the final position first; clients record their local summary from gameRef.
   io.to(room.id).emit('state', publicState(room));
   io.to(room.id).emit('game-ended', {
     result, termination, winnerColor, message,
@@ -540,6 +536,7 @@ async function verifyPassword(password, player) {
   const actual = Buffer.from(derived);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
+const authAttempts = new Map();
 function authRateLimit(request, response) {
   const ip = request.ip || request.socket.remoteAddress || 'unknown';
   const now = Date.now();
@@ -547,7 +544,7 @@ function authRateLimit(request, response) {
   if (attempts.length >= 20) { response.status(429).json({ error: 'Too many authentication attempts. Try again later.' }); return false; }
   attempts.push(now); authAttempts.set(ip, attempts); return true;
 }
-const authAttempts = new Map();
+
 app.post('/api/auth/register', async (request, response) => {
   if (!authRateLimit(request, response)) return;
   const email = normalizeEmail(request.body?.email);
@@ -565,49 +562,107 @@ app.post('/api/auth/register', async (request, response) => {
   await saveStore();
   response.status(201).json({ token: signToken(player.id), player: publicPlayer(player), account: { email, country, chessLevel, emailVerified: false } });
 });
-app.patch('/api/me', authHttp, async (request, response) => {
-  const name = cleanName(request.body?.name);
-  if (name.length < 2) return response.status(400).json({ error: 'Player name must contain at least two characters.' });
-  request.player.name = name;
-  if (request.body?.country !== undefined) {
-    request.player.country = String(request.body.country).trim().slice(0, 56);
+
+app.post('/api/auth/login', async (request, response) => {
+  if (!authRateLimit(request, response)) return;
+  const email = normalizeEmail(request.body?.email);
+  const player = Object.values(store.players).find(item => item.email === email);
+  if (!player || !(await verifyPassword(request.body?.password || '', player))) {
+    return response.status(401).json({ error: 'Email or password is incorrect.' });
   }
-  if (request.body?.chessLevel !== undefined) {
-    request.player.chessLevel = String(request.body.chessLevel).trim().slice(0, 24);
-  }
-  if (Number.isFinite(Number(request.body?.elo)) && (request.player.gamesPlayed || 0) === 0) {
-    const startElo = Math.max(400, Math.min(2000, Math.round(Number(request.body.elo))));
-    request.player.rating = startElo;
-  }
-  request.player.updatedAt = new Date().toISOString();
-  await saveStore();
-  response.json({ player: publicPlayer(request.player) });
+  response.json({
+    token: signToken(player.id),
+    player: publicPlayer(player),
+    account: {
+      email: player.email,
+      country: player.country || '',
+      chessLevel: player.chessLevel || 'Beginner',
+      emailVerified: Boolean(player.emailVerified)
+    }
+  });
 });
+
+app.post('/api/auth/firebase', async (request, response) => {
+  if (!authRateLimit(request, response)) return;
+  const idToken = String(request.body?.idToken || '');
+  const apiKey = process.env.FIREBASE_API_KEY;
+  if (!idToken || !apiKey) {
+    return response.status(400).json({ error: 'Missing Firebase token or server API key.' });
+  }
+
+  try {
+    const verifyRes = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+    });
+    const verifyData = await verifyRes.json();
+    const fbUser = verifyData?.users?.[0];
+    if (!fbUser?.localId) {
+      return response.status(401).json({ error: 'Invalid Firebase token.' });
+    }
+
+    const email = fbUser.email ? normalizeEmail(fbUser.email) : null;
+    let player = Object.values(store.players).find(
+      p => p.firebaseUid === fbUser.localId || (email && p.email === email)
+    );
+    let isNew = false;
+
+    if (!player) {
+      isNew = true;
+      const defaultName = cleanName(fbUser.displayName || (email ? email.split('@')[0] : 'Player')) || 'Player';
+      player = createPlayer(defaultName);
+      Object.assign(player, {
+        firebaseUid: fbUser.localId,
+        email,
+        country: 'India',
+        chessLevel: 'Beginner',
+        accountType: 'email',
+        emailVerified: Boolean(fbUser.emailVerified),
+      });
+    } else if (!player.firebaseUid) {
+      player.firebaseUid = fbUser.localId;
+      player.accountType = 'email';
+    }
+
+    await saveStore();
+    response.json({
+      token: signToken(player.id),
+      player: publicPlayer(player),
+      isNew,
+      account: {
+        email: player.email || null,
+        country: player.country || 'India',
+        chessLevel: player.chessLevel || 'Beginner',
+        emailVerified: Boolean(player.emailVerified),
+      },
+    });
+  } catch {
+    response.status(500).json({ error: 'Could not verify Firebase login.' });
+  }
+});
+
 app.post('/api/auth/logout', authHttp, async (request, response) => {
   request.player.authVersion = (request.player.authVersion || 0) + 1;
   request.player.updatedAt = new Date().toISOString();
   await saveStore();
-  // This backend permits one active socket per player; close it immediately so
-  // a logged-out token cannot continue sending match actions over an open socket.
   const activeSocketId = connectedPlayers.get(request.playerId);
   if (activeSocketId) io.sockets.sockets.get(activeSocketId)?.disconnect(true);
   response.json({ ok: true, sessionsRevoked: true });
 });
-app.get('/api/auth/account', authHttp, (request, response) => response.json({ account: { email: request.player.email || null, accountType: request.player.accountType || 'guest', country: request.player.country || '', chessLevel: request.player.chessLevel || 'Beginner', emailVerified: Boolean(request.player.emailVerified) } }));
+
+app.get('/api/auth/account', authHttp, (request, response) => response.json({
+  account: {
+    email: request.player.email || null,
+    accountType: request.player.accountType || 'guest',
+    country: request.player.country || '',
+    chessLevel: request.player.chessLevel || 'Beginner',
+    emailVerified: Boolean(request.player.emailVerified)
+  }
+}));
 
 app.get('/api/me', authHttp, (request, response) => response.json({ player: publicPlayer(request.player) }));
-app.patch('/api/me', authHttp, async (request, response) => {
-  const name = cleanName(request.body?.name);
-  if (name.length < 2) return response.status(400).json({ error: 'Player name must contain at least two characters.' });
-  request.player.name = name;
-  request.player.updatedAt = new Date().toISOString();
-  await saveStore();
-  response.json({ player: publicPlayer(request.player) });
-});
-app.get('/api/leaderboard', (_request, response) => {
-  const players = Object.values(store.players).sort((a, b) => b.rating - a.rating || b.wins - a.wins).slice(0, 50).map((player, index) => ({ rank: index + 1, ...publicPlayer(player) }));
-  response.json({ players });
-});
+
 app.patch('/api/me', authHttp, async (request, response) => {
   const name = cleanName(request.body?.name);
   if (name.length < 2) return response.status(400).json({ error: 'Player name must contain at least two characters.' });
@@ -618,13 +673,27 @@ app.patch('/api/me', authHttp, async (request, response) => {
   if (request.body?.chessLevel !== undefined) {
     request.player.chessLevel = String(request.body.chessLevel).trim().slice(0, 24);
   }
-  if (Number.isFinite(Number(request.body?.elo)) && (request.player.gamesPlayed || 0) === 0) {
+  if (Number.isFinite(Number(request.body?.elo)) && (request.player.games || 0) === 0) {
     const startElo = Math.max(400, Math.min(2000, Math.round(Number(request.body.elo))));
     request.player.rating = startElo;
   }
   request.player.updatedAt = new Date().toISOString();
   await saveStore();
   response.json({ player: publicPlayer(request.player) });
+});
+
+app.get('/api/leaderboard', (_request, response) => {
+  const players = Object.values(store.players).sort((a, b) => b.rating - a.rating || b.wins - a.wins).slice(0, 50).map((player, index) => ({ rank: index + 1, ...publicPlayer(player) }));
+  response.json({ players });
+});
+
+app.get('/api/matches', authHttp, (request, response) => {
+  const limit = Math.max(1, Math.min(50, Number(request.query?.limit) || 20));
+  const matches = store.matches
+    .filter(match => match.white?.id === request.playerId || match.black?.id === request.playerId)
+    .slice(-limit)
+    .reverse();
+  response.json({ matches });
 });
 
 const httpServer = createServer(app);
@@ -892,7 +961,6 @@ io.on('connection', socket => {
   });
 });
 
-// One-second authoritative clock broadcasts and disconnect-grace adjudication.
 setInterval(async () => {
   const now = Date.now();
   if (now - lastGuestLimitCleanup > 10 * 60 * 1000) {
@@ -940,7 +1008,6 @@ setInterval(async () => {
       syncClock(room, now);
     }
   }
-  // Expired waiting rooms are removed from the durable snapshot in batches.
   if (now % 30_000 < 1_000) await saveStore().catch(error => console.error('Periodic store flush failed:', error));
 }, 250);
 
@@ -963,7 +1030,6 @@ async function shutdown() {
         if (timeoutWinner) {
           await finishRoom(room, { winnerColor: timeoutWinner, result: 'Timeout', termination: 'timeout', message: `${timeoutWinner === 'w' ? 'White' : 'Black'} wins on time.` });
         } else {
-          // A graceful restart pauses live games at the exact persisted clock snapshot.
           room.clock.activeColor = null;
           room.clock.lastTickAt = null;
           room.suspendedAfterRestart = true;
