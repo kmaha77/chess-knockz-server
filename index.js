@@ -491,11 +491,25 @@ app.use((request, response, next) => {
   next();
 });
 
+function getArenaStatsSnapshot() {
+  return {
+    onlinePlayers: connectedPlayers.size,
+    queuedPlayers: matchmakingQueue.size,
+    activeGames: [...rooms.values()].filter(room => !room.ended && room.startedAt).length
+  };
+}
+let ioRef = null;
+function broadcastArenaStats() {
+  if (ioRef) ioRef.emit('arena-stats', getArenaStatsSnapshot());
+}
+
 app.get('/health', (_request, response) => response.json({
   ok: true, service: 'Chess Knockz multiplayer service', version: '0.5.0',
   storage: storageMode, activeRooms: [...rooms.values()].filter(room => !room.ended).length,
   queuedPlayers: matchmakingQueue.size, connectedPlayers: connectedPlayers.size
 }));
+
+app.get('/api/stats', (_request, response) => response.json(getArenaStatsSnapshot()));
 
 const guestSessionAttempts = new Map();
 let lastGuestLimitCleanup = 0;
@@ -704,6 +718,7 @@ const io = new Server(httpServer, {
   pingTimeout: 20_000,
   connectionStateRecovery: { maxDisconnectionDuration: RECONNECT_GRACE_MS, skipMiddlewares: false }
 });
+ioRef = io;
 io.use((socket, next) => {
   const playerId = verifyToken(socket.handshake.auth?.token);
   if (!playerId) return next(new Error('Unauthorized player session.'));
@@ -723,6 +738,7 @@ io.on('connection', socket => {
     if (old) old.disconnect(true);
   }
   connectedPlayers.set(player.id, socket.id);
+  broadcastArenaStats();
   socket.emit('authenticated', { player: publicPlayer(player) });
   resumePlayerRoom(socket);
 
@@ -744,6 +760,7 @@ io.on('connection', socket => {
       .sort((a, b) => a.queuedAt - b.queuedAt)[0];
     if (!candidate) {
       matchmakingQueue.set(player.id, { playerId: player.id, socketId: socket.id, name: player.name, rating, timeControl, queuedAt: now });
+      broadcastArenaStats();
       socket.emit('matchmaking-queued', { timeControl });
       return;
     }
@@ -751,6 +768,7 @@ io.on('connection', socket => {
     const rival = getPlayer(candidate.playerId);
     if (!rivalSocket || !rival) {
       matchmakingQueue.delete(candidate.playerId);
+      broadcastArenaStats();
       return socket.emit('matchmaking-queued', { timeControl });
     }
     matchmakingQueue.delete(candidate.playerId);
@@ -772,11 +790,15 @@ io.on('connection', socket => {
       });
     }
     emitRoomPresence(room);
+    broadcastArenaStats();
     await persistRoom(room);
   });
 
   socket.on('cancel-match', () => {
-    if (matchmakingQueue.delete(player.id)) socket.emit('matchmaking-cancelled');
+    if (matchmakingQueue.delete(player.id)) {
+      broadcastArenaStats();
+      socket.emit('matchmaking-cancelled');
+    }
   });
 
   socket.on('create-room', async payload => {
@@ -820,6 +842,7 @@ io.on('connection', socket => {
     const hostSocket = io.sockets.sockets.get(host.socketId);
     hostSocket?.emit('player-joined', { name: player.name });
     emitRoomPresence(room);
+    broadcastArenaStats();
     await persistRoom(room);
   });
 
@@ -947,11 +970,13 @@ io.on('connection', socket => {
     socket.leave(roomId);
     socket.data.room = undefined;
     socket.data.color = undefined;
+    broadcastArenaStats();
   });
 
   socket.on('disconnect', async () => {
     if (connectedPlayers.get(player.id) === socket.id) connectedPlayers.delete(player.id);
     matchmakingQueue.delete(player.id);
+    broadcastArenaStats();
     const room = rooms.get(socket.data.room);
     const seat = room?.players.find(item => item.id === player.id && item.socketId === socket.id);
     if (!room || !seat) return;
