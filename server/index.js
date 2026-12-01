@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { Server } from 'socket.io';
 import { Client as PgClient } from 'pg';
 import { Chess } from 'chess.js';
-import { calculateEloChanges, getRatingDivision, getRankedXpReward, DAILY_RANKED_XP_GAME_LIMIT } from './progression.js';
+import { calculateEloChanges, getRatingDivision, getRankedXpReward, DAILY_RANKED_XP_GAME_LIMIT } from '../shared/progression.js';
 import {
   createHash, createHmac, randomBytes, randomUUID, timingSafeEqual, scrypt as scryptCallback
 } from 'node:crypto';
@@ -67,7 +67,7 @@ function cleanName(value) {
 }
 function publicPlayer(player) {
   return {
-    id: player.id, name: player.name, country: player.country || '', rating: player.rating,
+    id: player.id, name: player.name, rating: player.rating,
     ratingDivision: getRatingDivision(player.rating).name,
     rankedXp: player.rankedXp || 0,
     wins: player.wins, losses: player.losses, draws: player.draws,
@@ -212,263 +212,14 @@ async function loadStore() {
   }
   if (migratedPlayers) await saveStore();
 
-  const now = Date.now();
-  for (const [code, saved] of Object.entries(store.rooms)) {
-    try {
-      if (!saved || !Array.isArray(saved.players) || saved.players.length > 2 || !saved.pgn) {
-        if (!saved?.pgn && saved?.fen) {
-          const game = new Chess(saved.fen);
-          saved.pgn = game.pgn();
-        }
-      }
-      const game = new Chess();
-      if (saved.pgn) game.loadPgn(saved.pgn);
-      else if (saved.fen) game.load(saved.fen);
-      const room = {
-        ...saved,
-        id: code,
-        ended: saved.status === 'finished' || Boolean(saved.ended),
-        game,
-        players: (saved.players || []).map(player => ({ ...player, socketId: null, connected: false, disconnectedAt: player.connected ? now : (player.disconnectedAt || now) })),
-        clock: { ...(saved.clock || {}), activeColor: null, lastTickAt: null, lastBroadcastAt: 0 },
-        suspendedAfterRestart: true,
-        recoveryDeadline: saved.status === 'active' && saved.players?.length === 2 ? now + RECONNECT_GRACE_MS : null,
-        chatTimesByPlayer: new Map(),
-        roomActionTimesByPlayer: new Map(),
-        drawOfferBy: null,
-        rematchRequests: new Set()
-      };
-      if (room.status === 'finished' && room.completedAt && now - room.completedAt > 7 * 24 * 60 * 60 * 1000) {
-        delete store.rooms[code];
-        continue;
-      }
-      rooms.set(code, room);
-    } catch (error) {
-      console.error(`Skipping corrupt saved room ${code}:`, error.message);
-    }
-  }
-  if (Object.keys(store.rooms).length > rooms.size) await saveStore();
-}
-function serializeRoom(room) {
-  return {
-    id: room.id, matchId: room.matchId, matchType: room.matchType, rated: room.rated,
-    status: room.status, ended: Boolean(room.ended), timeControl: room.timeControl, createdAt: room.createdAt,
-    startedAt: room.startedAt, completedAt: room.completedAt || null,
-    result: room.result || null, termination: room.termination || null,
-    players: room.players.map(({ socketId, ...player }) => ({ ...player, socketId: null })),
-    pgn: room.game.pgn(), fen: room.game.fen(),
-    clock: { ...room.clock, activeColor: room.clock.activeColor }
-  };
-}
-async function persistRoom(room) {
-  store.rooms[room.id] = serializeRoom(room);
-  await saveStore();
-}
-function newClock(controlId, activeColor = null) {
-  const control = TIME_CONTROLS[controlId] || TIME_CONTROLS['5+0'];
-  return {
-    wMs: control.baseMs, bMs: control.baseMs, baseMs: control.baseMs,
-    incrementMs: control.incrementMs, activeColor,
-    lastTickAt: null, lastBroadcastAt: 0
-  };
-}
-function clockView(room, now = Date.now()) {
-  let wMs = room.clock.wMs;
-  let bMs = room.clock.bMs;
-  if (room.clock.activeColor && room.clock.lastTickAt && !room.ended && !room.suspendedAfterRestart) {
-    const elapsed = Math.max(0, now - room.clock.lastTickAt);
-    if (room.clock.activeColor === 'w') wMs = Math.max(0, wMs - elapsed);
-    else bMs = Math.max(0, bMs - elapsed);
-  }
-  return { wMs: Math.floor(wMs), bMs: Math.floor(bMs), activeColor: room.clock.activeColor, serverTime: now, started: room.startedAt != null, timeControl: room.timeControl };
-}
-function applyClockTick(room, now = Date.now()) {
-  if (!room.startedAt || room.ended || room.suspendedAfterRestart || !room.clock.activeColor || !room.clock.lastTickAt) return null;
-  const elapsed = Math.max(0, now - room.clock.lastTickAt);
-  room.clock.lastTickAt = now;
-  const key = room.clock.activeColor === 'w' ? 'wMs' : 'bMs';
-  room.clock[key] = Math.max(0, room.clock[key] - elapsed);
-  if (room.clock[key] <= 0) {
-    return room.clock.activeColor === 'w' ? 'b' : 'w';
-  }
-  return null;
-}
-function publicState(room) {
-  return {
-    room: room.id, matchId: room.matchId, matchType: room.matchType,
-    fen: room.game.fen(), pgn: room.game.pgn(), turn: room.game.turn(),
-    over: room.ended || room.game.isGameOver(), started: Boolean(room.startedAt),
-    timeControl: room.timeControl, clock: clockView(room),
-    players: room.players.map(player => ({ id: player.id, name: player.name, color: player.color, connected: Boolean(player.connected) }))
-  };
-}
-function emitState(room) {
-  io.to(room.id).emit('state', publicState(room));
-}
-function reject(socket, message, room = null) {
-  socket.emit('room-error', { message, ...(room ? { state: publicState(room), fen: room.game.fen() } : {}) });
-}
-function findPlayer(room, socket) {
-  return room?.players.find(player => player.id === socket.data.playerId && player.socketId === socket.id);
-}
-function playerRoom(playerId) {
-  return [...rooms.values()].find(room => room.status !== 'finished' && room.players.some(player => player.id === playerId));
-}
-function makeRoomCode() {
-  let id;
-  do { id = randomBytes(4).toString('hex').toUpperCase(); } while (rooms.has(id));
-  return id;
-}
-function getPlayer(playerId) {
-  return store.players[playerId] || null;
-}
-function createRoom({ players, matchType, timeControl }) {
-  const id = makeRoomCode();
-  const clock = newClock(timeControl, players.length === 2 ? 'w' : null);
-  const now = Date.now();
-  const room = {
-    id, matchId: randomUUID(), matchType, rated: matchType === 'public', status: players.length === 2 ? 'active' : 'waiting',
-    timeControl, game: new Chess(), players, clock,
-    createdAt: now, startedAt: players.length === 2 ? now : null, completedAt: null,
-    ended: false, result: null, termination: null, drawOfferBy: null,
-    rematchRequests: new Set(), chatTimesByPlayer: new Map(), roomActionTimesByPlayer: new Map(),
-    suspendedAfterRestart: false
-  };
-  if (players.length === 2) room.clock.lastTickAt = now;
-  rooms.set(id, room);
-  return room;
-}
-function assignSocket(room, player, socket) {
-  if (socket.data.room && socket.data.room !== room.id) socket.leave(socket.data.room);
-  player.socketId = socket.id;
-  player.connected = true;
-  player.disconnectedAt = null;
-  socket.data.room = room.id;
-  socket.data.color = player.color;
-  socket.join(room.id);
-}
-function getPlayerStatsSnapshot(player) {
-  return publicPlayer(player);
-}
-function updateElo(room, winnerColor) {
-  const white = getPlayer(room.players.find(player => player.color === 'w')?.id);
-  const black = getPlayer(room.players.find(player => player.color === 'b')?.id);
-  if (!white || !black || !room.rated) return {};
-  const outcome = winnerColor === 'w' ? 'win' : winnerColor === 'b' ? 'loss' : 'draw';
-  const changes = calculateEloChanges(white.rating, black.rating, outcome);
-  white.rating = changes.whiteAfter;
-  black.rating = changes.blackAfter;
-  white.updatedAt = black.updatedAt = new Date().toISOString();
-  return { [white.id]: changes.whiteDelta, [black.id]: changes.blackDelta };
-}
-function awardRankedXp(player, outcome) {
-  if (!player) return 0;
-  const today = new Date().toISOString().slice(0, 10);
-  if (player.rankedRewardDate !== today) {
-    player.rankedRewardDate = today;
-    player.rankedRewardGames = 0;
-  }
-  if (player.rankedRewardGames >= DAILY_RANKED_XP_GAME_LIMIT) return 0;
-  const reward = getRankedXpReward(outcome);
-  player.rankedRewardGames += 1;
-  player.rankedXp = (player.rankedXp || 0) + reward;
-  return reward;
-}
-async function finishRoom(room, { winnerColor = null, result = 'Draw', termination = 'draw', message = 'The game ended.' }) {
-  if (room.ended) return;
-  room.ended = true;
-  room.status = 'finished';
-  room.result = result;
-  room.termination = termination;
-  room.completedAt = Date.now();
-  room.clock.activeColor = null;
-  room.clock.lastTickAt = null;
-  const ratingChanges = updateElo(room, winnerColor);
-  const rankedXpAwards = {};
-  for (const seat of room.players) {
-    const player = getPlayer(seat.id);
-    if (!player) continue;
-    const outcome = !winnerColor ? 'draw' : winnerColor === seat.color ? 'win' : 'loss';
-    player.games += 1;
-    if (outcome === 'draw') player.draws += 1;
-    else if (outcome === 'win') player.wins += 1;
-    else player.losses += 1;
-    // Only public ranked games grant ranked XP. Private friend games remain unranked and unrewarded.
-    rankedXpAwards[seat.id] = room.rated ? awardRankedXp(player, outcome) : 0;
-    player.updatedAt = new Date().toISOString();
-  }
-  const white = room.players.find(player => player.color === 'w');
-  const black = room.players.find(player => player.color === 'b');
-  const match = {
-    id: room.matchId, room: room.id, type: room.matchType, rated: room.rated,
-    timeControl: room.timeControl,
-    white: white ? { id: white.id, name: white.name, rating: getPlayer(white.id)?.rating ?? 800 } : null,
-    black: black ? { id: black.id, name: black.name, rating: getPlayer(black.id)?.rating ?? 800 } : null,
-    result: winnerColor === 'w' ? '1-0' : winnerColor === 'b' ? '0-1' : '1/2-1/2',
-    termination, pgn: room.game.pgn(), fen: room.game.fen(),
-    moves: room.game.history().length, startedAt: room.startedAt,
-    completedAt: room.completedAt, ratingChanges, rankedXpAwards
-  };
-  store.matches.push(match);
-  if (store.matches.length > MATCH_HISTORY_LIMIT) store.matches.splice(0, store.matches.length - MATCH_HISTORY_LIMIT);
-  await persistRoom(room);
-  const playerStats = {};
-  for (const seat of room.players) {
-    const player = getPlayer(seat.id);
-    if (player) playerStats[seat.id] = getPlayerStatsSnapshot(player);
-  }
-  // Deliver the final position first; clients record their local summary from gameRef.
-  io.to(room.id).emit('state', publicState(room));
-  io.to(room.id).emit('game-ended', {
-    result, termination, winnerColor, message,
-    playerStats, ratingChanges, rankedXpAwards, rated: room.rated,
-    match: { id: room.matchId, result: match.result, rated: room.rated }
-  });
-}
-function syncClock(room, now = Date.now()) {
-  const clock = clockView(room, now);
-  io.to(room.id).emit('clock', clock);
-}
 function actionAllowed(room, playerId, max = ROOM_ACTION_LIMIT) {
+  if (!room?.roomActionTimesByPlayer || !playerId) return true;
   const now = Date.now();
-  const list = (room.roomActionTimesByPlayer.get(playerId) || []).filter(time => now - time < ROOM_ACTION_WINDOW_MS);
+  const list = (room.roomActionTimesByPlayer[playerId] || []).filter(t => now - t < ROOM_ACTION_WINDOW_MS);
   if (list.length >= max) return false;
   list.push(now);
-  room.roomActionTimesByPlayer.set(playerId, list);
+  room.roomActionTimesByPlayer[playerId] = list;
   return true;
-}
-function emitRoomPresence(room) {
-  io.to(room.id).emit('room-presence', publicState(room));
-}
-function resumePlayerRoom(socket) {
-  const room = playerRoom(socket.data.playerId);
-  if (!room) return;
-  const player = room.players.find(item => item.id === socket.data.playerId);
-  if (!player) return;
-  const previousSocket = connectedPlayers.get(player.id);
-  if (previousSocket && previousSocket !== socket.id) {
-    const old = io.sockets.sockets.get(previousSocket);
-    if (old) old.disconnect(true);
-  }
-  connectedPlayers.set(player.id, socket.id);
-  assignSocket(room, player, socket);
-  if (room.suspendedAfterRestart) {
-    const everyoneBack = room.players.length === 2 && room.players.every(seat => seat.connected);
-    if (everyoneBack) {
-      room.suspendedAfterRestart = false;
-      room.recoveryDeadline = null;
-      room.clock.activeColor = room.game.turn();
-      room.clock.lastTickAt = Date.now();
-    }
-  }
-  const opponent = room.players.find(seat => seat.id !== player.id);
-  socket.emit('room-resumed', {
-    room: room.id, matchId: room.matchId, color: player.color,
-    opponent: opponent?.name || 'Waiting for player',
-    matchType: room.matchType, state: publicState(room)
-  });
-  emitRoomPresence(room);
-  persistRoom(room).catch(error => console.error('Could not persist reconnect:', error));
 }
 
 function authHttp(request, response, next) {
@@ -556,8 +307,8 @@ app.post('/api/auth/register', async (request, response) => {
   const country = String(request.body?.country || '').trim().slice(0, 56);
   const chessLevel = String(request.body?.chessLevel || 'Beginner').slice(0, 24);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return response.status(400).json({ error: 'Enter a valid email address.' });
-  if (password.length < 10 || password.length > 128) return response.status(400).json({ error: 'Password must be 10â€“128 characters.' });
-  if (name.length < 2 || name.length > 24) return response.status(400).json({ error: 'Username must be 2â€“24 characters.' });
+  if (password.length < 10 || password.length > 128) return response.status(400).json({ error: 'Password must be 10–128 characters.' });
+  if (name.length < 2 || name.length > 24) return response.status(400).json({ error: 'Username must be 2–24 characters.' });
   if (Object.values(store.players).some(player => player.email === email)) return response.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
   const player = createPlayer(name);
   const credentials = await hashPassword(password);
@@ -636,7 +387,7 @@ io.on('connection', socket => {
   function ensureNotQueued() { matchmakingQueue.delete(player.id); }
 
   socket.on('find-match', async payload => {
-    if (!actionAllowed({ roomActionTimesByPlayer: socket.data.playerActionTimes }, player.id, 1)) return reject(socket, 'Please wait before starting another search.');
+    // Cooldown removed so players can re-search immediately after cancelling
     if (rooms.size >= MAX_ROOMS) return reject(socket, 'The online arena is at capacity. Try again shortly.');
     const occupiedRoom = playerRoom(player.id);
     if (occupiedRoom && occupiedRoom.status !== 'finished') return reject(socket, 'You are already in an active game.');
@@ -683,12 +434,13 @@ io.on('connection', socket => {
   });
 
   socket.on('cancel-match', () => {
+    if (socket.data?.playerActionTimes && player?.id) { delete socket.data.playerActionTimes[player.id]; }
     if (matchmakingQueue.delete(player.id)) socket.emit('matchmaking-cancelled');
   });
 
   socket.on('create-room', async payload => {
     ensureNotQueued();
-    if (!actionAllowed({ roomActionTimesByPlayer: socket.data.playerActionTimes }, player.id, 5)) return reject(socket, 'Please wait before creating another room.');
+// cooldown removed
     if (rooms.size >= MAX_ROOMS) return reject(socket, 'The private-room service is at capacity.');
     const occupiedRoom = playerRoom(player.id);
     if (occupiedRoom && occupiedRoom.status !== 'finished') return reject(socket, 'Leave your current game before creating another room.');
@@ -707,7 +459,7 @@ io.on('connection', socket => {
 
   socket.on('join-room', async payload => {
     ensureNotQueued();
-    if (!actionAllowed({ roomActionTimesByPlayer: socket.data.playerActionTimes }, player.id, 8)) return reject(socket, 'Please wait before trying another room code.');
+// cooldown removed
     const id = String(payload?.room || '').trim().toUpperCase();
     if (!/^[A-Z0-9]{8}$/.test(id)) return reject(socket, 'Enter a valid 8-character room code.');
     const room = rooms.get(id);
@@ -791,7 +543,7 @@ io.on('connection', socket => {
     const seat = findPlayer(room, socket);
     if (!room || socket.data.room !== roomId || !seat || room.players.length !== 2 || room.ended) return;
     if (room.drawOfferBy) return reject(socket, 'A draw offer is already pending.');
-    if (!actionAllowed(room, player.id, 2)) return reject(socket, 'Please wait before another action.');
+// cooldown removed
     room.drawOfferBy = player.id;
     const opponent = room.players.find(item => item.id !== player.id);
     const opponentSocket = io.sockets.sockets.get(opponent?.socketId);
@@ -930,7 +682,7 @@ async function start() {
 }
 
 async function shutdown() {
-  console.log('Saving Chess Knockz multiplayer dataâ€¦');
+  console.log('Saving Chess Knockz multiplayer data…');
   try {
     const now = Date.now();
     for (const room of rooms.values()) {
@@ -966,3 +718,5 @@ start().catch(error => {
   console.error('Unable to start Chess Knockz multiplayer service:', error);
   process.exit(1);
 });
+
+}
