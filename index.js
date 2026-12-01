@@ -636,7 +636,7 @@ io.on('connection', socket => {
   function ensureNotQueued() { matchmakingQueue.delete(player.id); }
 
   socket.on('find-match', async payload => {
-    if (!actionAllowed({ roomActionTimesByPlayer: socket.data.playerActionTimes }, player.id, 1)) return reject(socket, 'Please wait before starting another search.');
+    // search cooldown removed
     if (rooms.size >= MAX_ROOMS) return reject(socket, 'The online arena is at capacity. Try again shortly.');
     const occupiedRoom = playerRoom(player.id);
     if (occupiedRoom && occupiedRoom.status !== 'finished') return reject(socket, 'You are already in an active game.');
