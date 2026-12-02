@@ -10,9 +10,31 @@
     "start": "node index.js"
   },
   "dependencies": {
+    "@capacitor-community/admob": "^8.5.1",
+    "@capacitor-firebase/authentication": "^8.6.0",
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/cli": "^8.6.3",
+    "@capacitor/core": "^8.6.3",
+    "@capacitor/keyboard": "^8.0.6",
+    "@vitejs/plugin-react": "^6.3.0",
     "chess.js": "^1.4.0",
     "express": "^4.21.2",
+    "firebase": "^12.19.0",
+    "lucide-react": "^1.85.0",
     "pg": "^8.16.3",
-    "socket.io": "^4.8.1"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.4",
+    "vite": "^8.4.0"
+  },
+  "overrides": {
+    "@grpc/grpc-js": "1.14.7",
+    "ws": "8.23.1"
+  },
+  "allowScripts": {
+    "@firebase/util@1.15.3": true,
+    "protobufjs@7.6.6": true
   }
 }
