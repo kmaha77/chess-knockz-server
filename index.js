@@ -451,7 +451,6 @@ function resumePlayerRoom(socket) {
     if (old) old.disconnect(true);
   }
   connectedPlayers.set(player.id, socket.id);
-  io.emit('arena-stats', getArenaStats());
   assignSocket(room, player, socket);
   if (room.suspendedAfterRestart) {
     const everyoneBack = room.players.length === 2 && room.players.every(seat => seat.connected);
@@ -594,18 +593,6 @@ app.patch('/api/me', authHttp, async (request, response) => {
   await saveStore();
   response.json({ player: publicPlayer(request.player) });
 });
-function getArenaStats() {
-  return {
-    onlinePlayers: connectedPlayers.size,
-    queuedPlayers: matchmakingQueue.size,
-    activeGames: [...rooms.values()].filter(room => !room.ended).length
-  };
-}
-
-app.get('/api/stats', (_request, response) => {
-  response.json(getArenaStats());
-});
-
 app.get('/api/leaderboard', (_request, response) => {
   const players = Object.values(store.players).sort((a, b) => b.rating - a.rating || b.wins - a.wins).slice(0, 50).map((player, index) => ({ rank: index + 1, ...publicPlayer(player) }));
   response.json({ players });
@@ -870,10 +857,7 @@ io.on('connection', socket => {
   });
 
   socket.on('disconnect', async () => {
-    if (connectedPlayers.get(player.id) === socket.id) {
-      connectedPlayers.delete(player.id);
-      io.emit('arena-stats', getArenaStats());
-    }
+    if (connectedPlayers.get(player.id) === socket.id) connectedPlayers.delete(player.id);
     matchmakingQueue.delete(player.id);
     const room = rooms.get(socket.data.room);
     const seat = room?.players.find(item => item.id === player.id && item.socketId === socket.id);
