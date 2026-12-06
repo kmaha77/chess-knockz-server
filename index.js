@@ -633,7 +633,8 @@ app.post('/api/auth/login', async (request, response) => {
   if (!authRateLimit(request, response)) return;
   const email = normalizeEmail(request.body?.email);
   const player = Object.values(store.players).find(item => normalizeEmail(item.email) === email && item.accountType === 'email');
-  if (!player || !(await verifyPassword(request.body?.password || '', player))) return response.status(401).json({ error: 'Email or password is incorrect.' });
+  if (!player) return response.status(404).json({ error: 'No account found with this email. Please sign up and play.' });
+  if (!(await verifyPassword(request.body?.password || '', player))) return response.status(401).json({ error: 'Email or password is incorrect.' });
   response.json({ token: signToken(player.id), player: publicPlayer(player), accountType: 'email', account: { email: player.email, country: player.country || '', chessLevel: player.chessLevel || 'Beginner', emailVerified: Boolean(player.emailVerified) } });
 });
 app.post('/api/auth/logout', authHttp, async (request, response) => {
