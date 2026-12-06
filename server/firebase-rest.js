@@ -9,7 +9,7 @@ export class FirebaseRestError extends Error {
 }
 
 function firebaseApiKey(explicitApiKey) {
-  const key = explicitApiKey || process.env.FIREBASE_WEB_API_KEY;
+  const key = explicitApiKey || process.env.FIREBASE_WEB_API_KEY || 'AIzaSyDcDlz44ddsdxe6P5XsyISu54Xs4PURd5g';
   if (!key) {
     throw new FirebaseRestError(
       'Google sign-in is not configured on the multiplayer server. Set FIREBASE_WEB_API_KEY.',
