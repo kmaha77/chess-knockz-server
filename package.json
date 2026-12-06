@@ -7,7 +7,16 @@
     "node": ">=20.6"
   },
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "node --test tests/*.test.js",
+    "check": "node --check index.js && node --check server/firebase-rest.js && node --check server/purge-player-data.js",
+    "android:sync": "cap sync android",
+    "android:icons": "node scripts/apply-android-icon.mjs",
+    "stockfish:copy": "node scripts/copy-stockfish.mjs",
+    "android:add": "cap add android"
   },
   "dependencies": {
     "@capacitor-community/admob": "^8.5.1",

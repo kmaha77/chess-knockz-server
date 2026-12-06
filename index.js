@@ -7,9 +7,11 @@ import { calculateEloChanges, getRatingDivision, getRankedXpReward, DAILY_RANKED
 import {
   createHash, createHmac, randomBytes, randomUUID, timingSafeEqual, scrypt as scryptCallback
 } from 'node:crypto';
-import { chmod, copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { deleteFirebaseIdentity, verifyFirebaseIdToken } from './server/firebase-rest.js';
+import { purgePlayerData } from './server/purge-player-data.js';
 const scrypt = promisify(scryptCallback);
 
 const app = express();
@@ -91,7 +93,7 @@ function signToken(playerId, now = Date.now()) {
   const signature = createHmac('sha256', tokenSecret).update(payload).digest('base64url');
   return `${payload}.${signature}`;
 }
-function verifyToken(token) {
+function verifyToken(token, { allowDeletedPlayer = false } = {}) {
   if (typeof token !== 'string' || token.length > 2048) return null;
   const [payload, signature, extra] = token.split('.');
   if (!payload || !signature || extra) return null;
@@ -103,7 +105,8 @@ function verifyToken(token) {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (!data.sub || !Number.isInteger(data.exp) || data.exp <= Math.floor(Date.now() / 1000)) return null;
     const player = store.players[data.sub];
-    return player && (data.ver || 0) === (player.authVersion || 0) ? data.sub : null;
+    if (!player) return allowDeletedPlayer ? data.sub : null;
+    return (data.ver || 0) === (player.authVersion || 0) ? data.sub : null;
   } catch { return null; }
 }
 function validStore(parsed) {
@@ -137,7 +140,7 @@ async function connectDatabase() {
   storageMode = 'postgres-jsonb-single-instance';
 }
 
-function saveStore() {
+function saveStore({ purgeBackup = false } = {}) {
   const snapshot = JSON.stringify(store);
   // Keep writes ordered, but let a later write recover after an earlier storage error.
   saveQueue = saveQueue.catch(() => {}).then(async () => {
@@ -149,15 +152,20 @@ function saveStore() {
     }
     await mkdir(dataDirectory, { recursive: true });
     const temporary = `${storeFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    try {
-      await copyFile(storeFile, backupFile);
-      await chmod(backupFile, 0o600);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+    if (!purgeBackup) {
+      try {
+        await copyFile(storeFile, backupFile);
+        await chmod(backupFile, 0o600);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
     }
     await writeFile(temporary, snapshot, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     await rename(temporary, storeFile);
     await chmod(storeFile, 0o600);
+    if (purgeBackup) {
+      try { await unlink(backupFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
   });
   return saveQueue;
 }
@@ -481,6 +489,17 @@ function authHttp(request, response, next) {
   next();
 }
 
+// Deletion is the only route allowed to validate a still-signed token after
+// the player record has already been purged. This makes a client retry safe.
+function authDeleteHttp(request, response, next) {
+  const token = String(request.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const playerId = verifyToken(token, { allowDeletedPlayer: true });
+  if (!playerId) return response.status(401).json({ error: 'Your player session is missing or expired. Sign in again and retry account deletion.' });
+  request.playerId = playerId;
+  request.player = getPlayer(playerId);
+  next();
+}
+
 app.use((request, response, next) => {
   const origin = request.headers.origin;
   if (origin && (isProduction ? !configuredOrigins.includes(origin) : configuredOrigins.length && !configuredOrigins.includes(origin))) {
@@ -490,8 +509,8 @@ app.use((request, response, next) => {
     response.setHeader('Access-Control-Allow-Origin', origin);
     response.setHeader('Vary', 'Origin');
   }
-  response.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,OPTIONS');
-  response.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+  response.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+  response.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Firebase-ID-Token');
   if (request.method === 'OPTIONS') return response.sendStatus(204);
   next();
 });
@@ -549,6 +568,50 @@ function authRateLimit(request, response) {
   attempts.push(now); authAttempts.set(ip, attempts); return true;
 }
 const authAttempts = new Map();
+app.post('/api/auth/firebase', async (request, response) => {
+  if (!authRateLimit(request, response)) return;
+  try {
+    const identity = await verifyFirebaseIdToken(request.body?.idToken);
+    if (!identity.email) return response.status(400).json({ error: 'The Google account did not provide an email address.' });
+
+    let player = Object.values(store.players).find(item => item.firebaseUid === identity.uid);
+    const isNew = !player;
+    if (!player) {
+      const emailOwner = Object.values(store.players).find(item => normalizeEmail(item.email) === identity.email);
+      if (emailOwner) {
+        return response.status(409).json({
+          error: 'This email already belongs to an Email/Password Chess Knockz account. Sign in with that method first or contact support to link accounts.'
+        });
+      }
+      player = createPlayer(identity.displayName || identity.email.split('@')[0]);
+      Object.assign(player, {
+        email: identity.email,
+        accountType: 'firebase',
+        firebaseUid: identity.uid,
+        emailVerified: identity.emailVerified,
+      });
+    } else {
+      player.accountType = 'firebase';
+      player.email = identity.email;
+      player.emailVerified = identity.emailVerified;
+      player.updatedAt = new Date().toISOString();
+      if (!player.firebaseUid) player.firebaseUid = identity.uid;
+    }
+
+    await saveStore();
+    response.json({
+      token: signToken(player.id),
+      player: publicPlayer(player),
+      accountType: 'firebase',
+      firebaseUid: identity.uid,
+      isNew,
+    });
+  } catch (error) {
+    const status = Number.isInteger(error?.statusCode) ? error.statusCode : 502;
+    response.status(status).json({ error: error?.message || 'Google sign-in could not be verified.' });
+  }
+});
+
 app.post('/api/auth/register', async (request, response) => {
   if (!authRateLimit(request, response)) return;
   const email = normalizeEmail(request.body?.email);
@@ -557,21 +620,21 @@ app.post('/api/auth/register', async (request, response) => {
   const country = String(request.body?.country || '').trim().slice(0, 56);
   const chessLevel = String(request.body?.chessLevel || 'Beginner').slice(0, 24);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return response.status(400).json({ error: 'Enter a valid email address.' });
-  if (password.length < 10 || password.length > 128) return response.status(400).json({ error: 'Password must be 10â€“128 characters.' });
-  if (name.length < 2 || name.length > 24) return response.status(400).json({ error: 'Username must be 2â€“24 characters.' });
-  if (Object.values(store.players).some(player => player.email === email)) return response.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+  if (password.length < 10 || password.length > 128) return response.status(400).json({ error: 'Password must be 10–128 characters.' });
+  if (name.length < 2 || name.length > 24) return response.status(400).json({ error: 'Username must be 2–24 characters.' });
+  if (Object.values(store.players).some(player => normalizeEmail(player.email) === email)) return response.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
   const player = createPlayer(name);
   const credentials = await hashPassword(password);
   Object.assign(player, { email, passwordSalt: credentials.salt, passwordHash: credentials.hash, country, chessLevel, accountType: 'email', emailVerified: false });
   await saveStore();
-  response.status(201).json({ token: signToken(player.id), player: publicPlayer(player), account: { email, country, chessLevel, emailVerified: false } });
+  response.status(201).json({ token: signToken(player.id), player: publicPlayer(player), accountType: 'email', account: { email, country, chessLevel, emailVerified: false } });
 });
 app.post('/api/auth/login', async (request, response) => {
   if (!authRateLimit(request, response)) return;
   const email = normalizeEmail(request.body?.email);
-  const player = Object.values(store.players).find(item => item.email === email);
+  const player = Object.values(store.players).find(item => normalizeEmail(item.email) === email && item.accountType === 'email');
   if (!player || !(await verifyPassword(request.body?.password || '', player))) return response.status(401).json({ error: 'Email or password is incorrect.' });
-  response.json({ token: signToken(player.id), player: publicPlayer(player), account: { email: player.email, country: player.country || '', chessLevel: player.chessLevel || 'Beginner', emailVerified: Boolean(player.emailVerified) } });
+  response.json({ token: signToken(player.id), player: publicPlayer(player), accountType: 'email', account: { email: player.email, country: player.country || '', chessLevel: player.chessLevel || 'Beginner', emailVerified: Boolean(player.emailVerified) } });
 });
 app.post('/api/auth/logout', authHttp, async (request, response) => {
   request.player.authVersion = (request.player.authVersion || 0) + 1;
@@ -590,9 +653,75 @@ app.patch('/api/me', authHttp, async (request, response) => {
   const name = cleanName(request.body?.name);
   if (name.length < 2) return response.status(400).json({ error: 'Player name must contain at least two characters.' });
   request.player.name = name;
+  if (typeof request.body?.country === 'string') request.player.country = request.body.country.trim().slice(0, 56);
+  if (typeof request.body?.chessLevel === 'string') request.player.chessLevel = request.body.chessLevel.trim().slice(0, 24);
   request.player.updatedAt = new Date().toISOString();
   await saveStore();
   response.json({ player: publicPlayer(request.player) });
+});
+
+app.delete('/api/me', authDeleteHttp, async (request, response) => {
+  const playerId = request.playerId;
+  const player = request.player;
+
+  // A previous successful request may have removed this player already.
+  if (!player) {
+    purgePlayerData(store, playerId);
+    try {
+      await saveStore({ purgeBackup: true });
+    } catch (error) {
+      console.error('Account deletion retry persistence failed:', error);
+      return response.status(500).json({ error: 'The account is marked deleted but the multiplayer store could not finish saving. Please retry or contact support.' });
+    }
+    return response.json({ ok: true, alreadyDeleted: true });
+  }
+
+  const accountType = player.accountType || (player.passwordHash ? 'email' : 'guest');
+  if (accountType === 'firebase') {
+    const firebaseIdToken = String(request.headers['x-firebase-id-token'] || '');
+    if (!player.firebaseUid || !firebaseIdToken) {
+      return response.status(400).json({ error: 'A fresh Google sign-in token is required to delete this Google-linked account.' });
+    }
+    try {
+      await deleteFirebaseIdentity(firebaseIdToken, player.firebaseUid);
+    } catch (error) {
+      const status = Number.isInteger(error?.statusCode) ? error.statusCode : 502;
+      return response.status(status).json({ error: error?.message || 'Google account data could not be deleted. Please retry.' });
+    }
+  }
+
+  // Remove live matchmaking and rooms before deleting the player record.
+  matchmakingQueue.delete(playerId);
+  for (const room of [...rooms.values()]) {
+    if (!room.players.some(seat => seat.id === playerId)) continue;
+    io.to(room.id).emit('room-closed', { message: 'This room has closed because a player deleted their account.' });
+    for (const seat of room.players) {
+      const socketId = connectedPlayers.get(seat.id);
+      if (socketId) {
+        const liveSocket = io.sockets.sockets.get(socketId);
+        if (liveSocket) {
+          liveSocket.data.room = undefined;
+          liveSocket.leave(room.id);
+        }
+      }
+    }
+    rooms.delete(room.id);
+    delete store.rooms[room.id];
+  }
+  const activeSocketId = connectedPlayers.get(playerId);
+  connectedPlayers.delete(playerId);
+  if (activeSocketId) io.sockets.sockets.get(activeSocketId)?.disconnect(true);
+
+  purgePlayerData(store, playerId);
+  try {
+    await saveStore({ purgeBackup: true });
+  } catch (error) {
+    console.error('Account deletion store write failed:', error);
+    return response.status(500).json({ error: 'The linked identity was removed, but the multiplayer data store could not finish saving the deletion. Contact support before retrying.' });
+  }
+
+  io.emit('arena-stats', getArenaStats());
+  response.json({ ok: true, deleted: true, accountType });
 });
 function getArenaStats() {
   return {

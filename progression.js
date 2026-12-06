@@ -11,39 +11,71 @@ export const RATING_DIVISIONS = [
   { name: 'Elite', minimum: 2000, maximum: Infinity }
 ];
 
-export const KINGDOM_TITLES = [
-  { name: 'Squire', xp: 0 },
-  { name: 'Knight', xp: 500 },
-  { name: 'Lord', xp: 1500 },
-  { name: 'Baron', xp: 3500 },
-  { name: 'Duke', xp: 7000 },
-  { name: 'Prince', xp: 12000 },
-  { name: 'King', xp: 20000 },
-  { name: 'Emperor', xp: 35000 }
+export const KINGDOM_LEGACY_STAGES = [
+  { xp: 0, male: 'Squire', female: 'Squire' },
+  { xp: 500, male: 'Knight', female: 'Knight' },
+  { xp: 1500, male: 'Lord', female: 'Lady' },
+  { xp: 3500, male: 'Baron', female: 'Baroness' },
+  { xp: 7000, male: 'Duke', female: 'Duchess' },
+  { xp: 12000, male: 'Prince', female: 'Princess' },
+  { xp: 20000, male: 'King', female: 'Queen' },
+  { xp: 35000, male: 'Emperor', female: 'Empress' }
 ];
 
-export const RANKED_XP_REWARDS = Object.freeze({ win: 80, draw: 60, loss: 50 });
-export const AI_XP_REWARDS = Object.freeze({ win: 25, draw: 15, loss: 15 });
+export const KINGDOM_TITLES = KINGDOM_LEGACY_STAGES.map(stage => ({
+  name: stage.male,
+  male: stage.male,
+  female: stage.female,
+  xp: stage.xp
+}));
+
+export const RANKED_XP_REWARDS = Object.freeze({ win: 80, draw: 60, loss: 0 });
+export const AI_XP_REWARDS = Object.freeze({ win: 25, draw: 15, loss: 0 });
 export const DAILY_RANKED_XP_GAME_LIMIT = 5;
 export const DAILY_AI_XP_GAME_LIMIT = 3;
+export const DAILY_LOGIN_XP = 50;
+export const PUZZLE_SOLVE_XP = 25;
 export const SEVEN_DAY_STREAK_XP = 50;
+
+export function normalizeLegacyGender(gender) {
+  return String(gender || '').trim().toLowerCase() === 'female' ? 'female' : 'male';
+}
+
+export function getLegacyStageTitle(stageOrTitle, gender = 'male') {
+  const track = normalizeLegacyGender(gender);
+  if (!stageOrTitle) return KINGDOM_LEGACY_STAGES[0][track];
+  if (typeof stageOrTitle === 'object') {
+    return stageOrTitle[track] || stageOrTitle.male || stageOrTitle.name || KINGDOM_LEGACY_STAGES[0][track];
+  }
+  const found = KINGDOM_LEGACY_STAGES.find(item => item.male === stageOrTitle || item.female === stageOrTitle);
+  return found ? found[track] : String(stageOrTitle);
+}
 
 export function getRatingDivision(rating) {
   const value = Math.max(MIN_ARENA_RATING, Number(rating) || MIN_ARENA_RATING);
   return RATING_DIVISIONS.find(division => value >= division.minimum && value <= division.maximum) || RATING_DIVISIONS[0];
 }
 
-export function getKingdomTitle(xp) {
+export function getKingdomTitle(xp, gender = 'male') {
   const value = Math.max(0, Number(xp) || 0);
-  return [...KINGDOM_TITLES].reverse().find(title => value >= title.xp) || KINGDOM_TITLES[0];
+  const stage = [...KINGDOM_LEGACY_STAGES].reverse().find(item => value >= item.xp) || KINGDOM_LEGACY_STAGES[0];
+  return {
+    ...stage,
+    name: getLegacyStageTitle(stage, gender)
+  };
 }
 
-export function getKingdomProgress(xp) {
+export function getKingdomProgress(xp, gender = 'male') {
   const value = Math.max(0, Number(xp) || 0);
-  const current = getKingdomTitle(value);
-  const index = KINGDOM_TITLES.findIndex(title => title.name === current.name);
-  const next = KINGDOM_TITLES[index + 1] || null;
-  if (!next) return { current, next: null, currentXp: value, progressXp: 0, requiredXp: 0, percent: 100, remainingXp: 0 };
+  const track = normalizeLegacyGender(gender);
+  const currentStage = getKingdomTitle(value, track);
+  const index = KINGDOM_LEGACY_STAGES.findIndex(item => item.xp === currentStage.xp);
+  const nextStage = KINGDOM_LEGACY_STAGES[index + 1] || null;
+  const current = { ...currentStage, name: currentStage[track] };
+  const next = nextStage ? { ...nextStage, name: nextStage[track] } : null;
+  if (!next) {
+    return { current, next: null, currentXp: value, progressXp: 0, requiredXp: 0, percent: 100, remainingXp: 0 };
+  }
   const requiredXp = next.xp - current.xp;
   const progressXp = Math.max(0, value - current.xp);
   return {
@@ -77,10 +109,6 @@ export function getAiXpReward(outcome) {
   return AI_XP_REWARDS[outcome] || 0;
 }
 
-export function getPuzzleXpReward(difficulty) {
-  const value = String(difficulty || '').trim().toLowerCase();
-  if (value === 'expert') return 12;
-  if (value === 'hard') return 10;
-  if (value === 'medium') return 5;
-  return 3;
+export function getPuzzleXpReward() {
+  return PUZZLE_SOLVE_XP;
 }
