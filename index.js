@@ -635,7 +635,7 @@ app.get('/delete-account', (request, response) => {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Account Deletion — Chess Knockz Duel Arena</title>
+  <title>Account Deletion ï¿½ Chess Knockz Duel Arena</title>
   <style>
     body { font-family: Arial, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #222; }
     h1, h2 { color: #111; }
@@ -643,20 +643,15 @@ app.get('/delete-account', (request, response) => {
   </style>
 </head>
 <body>
-  <h1>Delete Your Account — Chess Knockz Duel Arena</h1>
+  <h1>Delete Your Account ï¿½ Chess Knockz Duel Arena</h1>
   <p><strong>Developer:</strong> M3 DIMENSIONS</p>
 
-  <h2>Option 1: Delete Directly Inside the App (Immediate)</h2>
+  <h2>How to Delete Your Account (Immediate)</h2>
   <ol>
     <li>Open <strong>Chess Knockz Duel Arena</strong> and sign in to your account.</li>
     <li>Go to <strong>Settings</strong>.</li>
     <li>Tap <strong>Delete Account</strong> and confirm.</li>
   </ol>
-
-  <h2>Option 2: Request Deletion via Email (If App Is Uninstalled)</h2>
-  <div class="box">
-    Send an email to <strong>k.maha77@gmail.com</strong> from your registered email address with the subject <strong>"Delete Account — Chess Knockz Duel Arena"</strong>. Your request will be processed within 7 days.
-  </div>
 
   <h2>What Data Is Deleted</h2>
   <ul>
