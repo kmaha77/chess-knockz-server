@@ -629,6 +629,43 @@ app.post('/api/auth/register', async (request, response) => {
   await saveStore();
   response.status(201).json({ token: signToken(player.id), player: publicPlayer(player), accountType: 'email', account: { email, country, chessLevel, emailVerified: false } });
 });
+app.get('/delete-account', (request, response) => {
+  response.type('html').send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Account Deletion — Chess Knockz Duel Arena</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #222; }
+    h1, h2 { color: #111; }
+    .box { background: #f5f5f5; padding: 16px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Delete Your Account — Chess Knockz Duel Arena</h1>
+  <p><strong>Developer:</strong> M3 DIMENSIONS</p>
+
+  <h2>Option 1: Delete Directly Inside the App (Immediate)</h2>
+  <ol>
+    <li>Open <strong>Chess Knockz Duel Arena</strong> and sign in to your account.</li>
+    <li>Go to <strong>Settings</strong>.</li>
+    <li>Tap <strong>Delete Account</strong> and confirm.</li>
+  </ol>
+
+  <h2>Option 2: Request Deletion via Email (If App Is Uninstalled)</h2>
+  <div class="box">
+    Send an email to <strong>k.maha77@gmail.com</strong> from your registered email address with the subject <strong>"Delete Account — Chess Knockz Duel Arena"</strong>. Your request will be processed within 7 days.
+  </div>
+
+  <h2>What Data Is Deleted</h2>
+  <ul>
+    <li><strong>Permanently deleted:</strong> Your player profile, registered email address, authentication credentials, ratings, and game progression data.</li>
+    <li><strong>Retained data:</strong> None. Once deleted, your account cannot be recovered.</li>
+  </ul>
+</body>
+</html>`);
+});
 app.post('/api/auth/login', async (request, response) => {
   if (!authRateLimit(request, response)) return;
   const email = normalizeEmail(request.body?.email);
