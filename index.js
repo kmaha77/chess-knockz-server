@@ -69,7 +69,8 @@ function cleanName(value) {
 }
 function publicPlayer(player) {
   return {
-    id: player.id, name: player.name, country: player.country || '', rating: player.rating,
+    id: player.id, name: player.name, accountType: player.accountType || (player.passwordHash ? 'email' : player.firebaseUid ? 'firebase' : 'guest'),
+    country: player.country || '', rating: player.rating,
     ratingDivision: getRatingDivision(player.rating).name,
     rankedXp: player.rankedXp || 0,
     wins: player.wins, losses: player.losses, draws: player.draws,
@@ -307,7 +308,7 @@ function publicState(room) {
     fen: room.game.fen(), pgn: room.game.pgn(), turn: room.game.turn(),
     over: room.ended || room.game.isGameOver(), started: Boolean(room.startedAt),
     timeControl: room.timeControl, clock: clockView(room),
-    players: room.players.map(player => ({ id: player.id, name: player.name, country: store.players[player.id]?.country || player.country || '', color: player.color, connected: Boolean(player.connected) }))
+    players: room.players.map(player => ({ id: player.id, name: player.name, color: player.color, connected: Boolean(player.connected) }))
   };
 }
 function emitState(room) {
@@ -629,44 +630,11 @@ app.post('/api/auth/register', async (request, response) => {
   await saveStore();
   response.status(201).json({ token: signToken(player.id), player: publicPlayer(player), accountType: 'email', account: { email, country, chessLevel, emailVerified: false } });
 });
-app.get('/delete-account', (request, response) => {
-  response.type('html').send(`<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Account Deletion � Chess Knockz Duel Arena</title>
-  <style>
-    body { font-family: Arial, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #222; }
-    h1, h2 { color: #111; }
-    .box { background: #f5f5f5; padding: 16px; border-radius: 8px; }
-  </style>
-</head>
-<body>
-  <h1>Delete Your Account � Chess Knockz Duel Arena</h1>
-  <p><strong>Developer:</strong> M3 DIMENSIONS</p>
-
-  <h2>How to Delete Your Account (Immediate)</h2>
-  <ol>
-    <li>Open <strong>Chess Knockz Duel Arena</strong> and sign in to your account.</li>
-    <li>Go to <strong>Settings</strong>.</li>
-    <li>Tap <strong>Delete Account</strong> and confirm.</li>
-  </ol>
-
-  <h2>What Data Is Deleted</h2>
-  <ul>
-    <li><strong>Permanently deleted:</strong> Your player profile, registered email address, authentication credentials, ratings, and game progression data.</li>
-    <li><strong>Retained data:</strong> None. Once deleted, your account cannot be recovered.</li>
-  </ul>
-</body>
-</html>`);
-});
 app.post('/api/auth/login', async (request, response) => {
   if (!authRateLimit(request, response)) return;
   const email = normalizeEmail(request.body?.email);
   const player = Object.values(store.players).find(item => normalizeEmail(item.email) === email && item.accountType === 'email');
-  if (!player) return response.status(404).json({ error: 'No account found with this email. Please sign up and play.' });
-  if (!(await verifyPassword(request.body?.password || '', player))) return response.status(401).json({ error: 'Email or password is incorrect.' });
+  if (!player || !(await verifyPassword(request.body?.password || '', player))) return response.status(401).json({ error: 'Email or password is incorrect.' });
   response.json({ token: signToken(player.id), player: publicPlayer(player), accountType: 'email', account: { email: player.email, country: player.country || '', chessLevel: player.chessLevel || 'Beginner', emailVerified: Boolean(player.emailVerified) } });
 });
 app.post('/api/auth/logout', authHttp, async (request, response) => {
@@ -768,9 +736,40 @@ app.get('/api/stats', (_request, response) => {
   response.json(getArenaStats());
 });
 
-app.get('/api/leaderboard', (_request, response) => {
-  const players = Object.values(store.players).sort((a, b) => b.rating - a.rating || b.wins - a.wins).slice(0, 50).map((player, index) => ({ rank: index + 1, ...publicPlayer(player) }));
-  response.json({ players });
+function isRegisteredLeaderboardPlayer(player) {
+  if (!player || typeof player !== 'object') return false;
+  const accountType = String(player.accountType || '').trim().toLowerCase();
+  if (accountType === 'email' || accountType === 'firebase') return true;
+  if (accountType) return false;
+  // Backward compatibility for older saved records before accountType was added.
+  return Boolean(player.passwordHash || player.firebaseUid);
+}
+
+app.get('/api/leaderboard', (request, response) => {
+  const allPlayers = Object.values(store.players);
+  // Guest sessions can play, but only verified account types enter public rankings.
+  const eligiblePlayers = allPlayers.filter(isRegisteredLeaderboardPlayer);
+  const countryMap = new Map();
+  for (const player of eligiblePlayers) {
+    const country = String(player.country || '').trim();
+    if (!country) continue;
+    const key = country.toLocaleLowerCase();
+    if (!countryMap.has(key)) countryMap.set(key, country);
+  }
+
+  const countryQuery = String(request.query.country || '').trim().toLocaleLowerCase();
+  const scopedPlayers = countryQuery
+    ? eligiblePlayers.filter(player => String(player.country || '').trim().toLocaleLowerCase() === countryQuery)
+    : eligiblePlayers.slice();
+  const sortedPlayers = scopedPlayers.sort((a, b) => b.rating - a.rating || b.wins - a.wins);
+  // Worldwide is intentionally capped at Top 50; a country view ranks that country's full pool.
+  const rankedPlayers = countryQuery ? sortedPlayers : sortedPlayers.slice(0, 50);
+  const players = rankedPlayers.map((player, index) => ({ rank: index + 1, ...publicPlayer(player) }));
+
+  response.json({
+    players,
+    countries: Array.from(countryMap.values()).sort((a, b) => a.localeCompare(b))
+  });
 });
 app.get('/api/matches', authHttp, (request, response) => {
   const limit = Math.min(50, Math.max(1, Number(request.query.limit) || 20));
@@ -900,7 +899,7 @@ io.on('connection', socket => {
       opponent: host.name, matchType: 'private', state: publicState(room)
     });
     const hostSocket = io.sockets.sockets.get(host.socketId);
-    hostSocket?.emit('player-joined', { name: player.name, country: store.players[player.id]?.country || player.country || '' });
+    hostSocket?.emit('player-joined', { name: player.name });
     emitRoomPresence(room);
     await persistRoom(room);
   });
@@ -1108,7 +1107,7 @@ async function start() {
 }
 
 async function shutdown() {
-  console.log('Saving Chess Knockz multiplayer dataâ€¦');
+  console.log('Saving Chess Knockz multiplayer data…');
   try {
     const now = Date.now();
     for (const room of rooms.values()) {
