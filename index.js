@@ -38,6 +38,21 @@ const storeFile = resolve(dataDirectory, 'chess-knockz-store.json');
 const backupFile = `${storeFile}.bak`;
 const DATABASE_LOCK_ID = '1129004626';
 let databaseClient = null;
+const puzzleCompletionCounts = new Map();
+const puzzleCatalogIds = new Set();
+
+async function purgePuzzleProgressForPlayer(playerId) {
+  try {
+    if (databaseClient) {
+      await databaseClient.query('DELETE FROM player_puzzle_completions WHERE player_id = $1', [playerId]);
+    }
+    puzzleCompletionCounts.delete(playerId);
+    return true;
+  } catch (error) {
+    console.error('Puzzle completion cleanup failed:', error);
+    return false;
+  }
+}
 let storageMode = process.env.DATABASE_URL ? 'postgres-jsonb-single-instance' : 'persistent-json-single-instance';
 const TOKEN_TTL_SECONDS = 60 * 60 * 24 * 90;
 const RECONNECT_GRACE_MS = 90_000;
@@ -74,7 +89,8 @@ function publicPlayer(player) {
     ratingDivision: getRatingDivision(player.rating).name,
     rankedXp: player.rankedXp || 0,
     wins: player.wins, losses: player.losses, draws: player.draws,
-    games: player.games, createdAt: player.createdAt
+    games: player.games, createdAt: player.createdAt,
+    puzzlesSolved: puzzleCompletionCounts.get(player.id) || 0
   };
 }
 function createPlayer(name) {
@@ -132,6 +148,82 @@ async function connectDatabase() {
       state JSONB NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
+    await client.query(`CREATE TABLE IF NOT EXISTS player_puzzle_completions (
+      player_id TEXT NOT NULL,
+      puzzle_id TEXT NOT NULL,
+      completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (player_id, puzzle_id)
+    )`);
+    await client.query(`ALTER TABLE player_puzzle_completions
+      ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`);
+
+    const manifestIds = JSON.parse(await readFile(new URL('./puzzle-ids.json', import.meta.url), 'utf8'));
+    if (!Array.isArray(manifestIds) || manifestIds.length !== 25000) {
+      throw new Error('Puzzle ID manifest must contain exactly 25,000 IDs.');
+    }
+    puzzleCatalogIds.clear();
+    for (const id of manifestIds) {
+      if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/.test(id) || puzzleCatalogIds.has(id)) {
+        throw new Error('Puzzle ID manifest contains a duplicate or invalid ID.');
+      }
+      puzzleCatalogIds.add(id);
+    }
+
+    // One-time migration of existing completedPuzzleIds from the JSONB store.
+    // Preserve every legacy completion ID, including IDs retired from the current catalogue.
+    await client.query(`
+      INSERT INTO player_puzzle_completions (player_id, puzzle_id)
+      SELECT player_entry.key, completed.puzzle_id
+      FROM chess_knockz_state AS snapshot
+      CROSS JOIN LATERAL jsonb_each(
+        CASE WHEN jsonb_typeof(snapshot.state->'players') = 'object'
+          THEN snapshot.state->'players' ELSE '{}'::jsonb END
+      ) AS player_entry(key, value)
+      CROSS JOIN LATERAL jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(player_entry.value->'completedPuzzleIds') = 'array'
+          THEN player_entry.value->'completedPuzzleIds' ELSE '[]'::jsonb END
+      ) AS completed(puzzle_id)
+      WHERE snapshot.id = 1
+        AND completed.puzzle_id IS NOT NULL
+        AND completed.puzzle_id <> ''
+      ON CONFLICT (player_id, puzzle_id) DO NOTHING
+    `);
+
+    // Remove the legacy arrays after migration so the JSONB snapshot stays small.
+    await client.query(`
+      UPDATE chess_knockz_state AS snapshot
+      SET state = jsonb_set(
+        snapshot.state,
+        '{players}',
+        COALESCE((
+          SELECT jsonb_object_agg(player_entry.key, player_entry.value - 'completedPuzzleIds')
+          FROM jsonb_each(
+            CASE WHEN jsonb_typeof(snapshot.state->'players') = 'object'
+              THEN snapshot.state->'players' ELSE '{}'::jsonb END
+          ) AS player_entry(key, value)
+        ), '{}'::jsonb),
+        true
+      ), updated_at = NOW()
+      WHERE snapshot.id = 1
+        AND EXISTS (
+          SELECT 1
+          FROM jsonb_each(
+            CASE WHEN jsonb_typeof(snapshot.state->'players') = 'object'
+              THEN snapshot.state->'players' ELSE '{}'::jsonb END
+          ) AS player_entry(key, value)
+          WHERE player_entry.value ? 'completedPuzzleIds'
+        )
+    `);
+
+    const puzzleCounts = await client.query(`
+      SELECT player_id, COUNT(*)::int AS puzzles_solved
+      FROM player_puzzle_completions
+      GROUP BY player_id
+    `);
+    puzzleCompletionCounts.clear();
+    for (const row of puzzleCounts.rows) {
+      puzzleCompletionCounts.set(String(row.player_id), Number(row.puzzles_solved) || 0);
+    }
   } catch (error) {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [DATABASE_LOCK_ID]).catch(() => {});
     await client.end();
@@ -674,6 +766,9 @@ app.delete('/api/me', authDeleteHttp, async (request, response) => {
       console.error('Account deletion retry persistence failed:', error);
       return response.status(500).json({ error: 'The account is marked deleted but the multiplayer store could not finish saving. Please retry or contact support.' });
     }
+    if (!(await purgePuzzleProgressForPlayer(playerId))) {
+      return response.status(500).json({ error: 'Puzzle progress could not be removed. Please retry account deletion.' });
+    }
     return response.json({ ok: true, alreadyDeleted: true });
   }
 
@@ -720,6 +815,9 @@ app.delete('/api/me', authDeleteHttp, async (request, response) => {
     console.error('Account deletion store write failed:', error);
     return response.status(500).json({ error: 'The linked identity was removed, but the multiplayer data store could not finish saving the deletion. Contact support before retrying.' });
   }
+  if (!(await purgePuzzleProgressForPlayer(playerId))) {
+    return response.status(500).json({ error: 'Puzzle progress could not be removed. Please retry account deletion.' });
+  }
 
   io.emit('arena-stats', getArenaStats());
   response.json({ ok: true, deleted: true, accountType });
@@ -745,6 +843,50 @@ function isRegisteredLeaderboardPlayer(player) {
   return Boolean(player.passwordHash || player.firebaseUid);
 }
 
+app.post('/api/puzzles/complete', authHttp, async (request, response) => {
+  if (!isRegisteredLeaderboardPlayer(request.player)) {
+    return response.status(403).json({ error: 'Sign in with an Email or Google account to record puzzle progress.' });
+  }
+  if (!databaseClient) {
+    return response.status(503).json({ error: 'Persistent puzzle storage is unavailable. Please retry when connected.' });
+  }
+
+  const rawId = request.body?.puzzleId;
+  if (typeof rawId !== 'string' || !rawId.trim() || rawId.length > 120 || /[\u0000-\u001f]/.test(rawId)) {
+    return response.status(400).json({ error: 'A valid puzzle ID is required.' });
+  }
+  const puzzleId = rawId.trim();
+  if (!puzzleCatalogIds.has(puzzleId)) {
+    return response.status(404).json({ error: 'Puzzle ID is not part of the installed puzzle catalogue.' });
+  }
+
+  try {
+    const result = await databaseClient.query(`
+      INSERT INTO player_puzzle_completions (player_id, puzzle_id)
+      VALUES ($1, $2)
+      ON CONFLICT (player_id, puzzle_id) DO NOTHING
+      RETURNING puzzle_id
+    `, [request.playerId, puzzleId]);
+
+    const recorded = result.rowCount === 1;
+    let puzzlesSolved = puzzleCompletionCounts.get(request.playerId) || 0;
+    if (recorded) {
+      puzzlesSolved += 1;
+      puzzleCompletionCounts.set(request.playerId, puzzlesSolved);
+    }
+
+    return response.json({
+      ok: true,
+      recorded: recorded ? 1 : 0,
+      alreadyRecorded: recorded ? 0 : 1,
+      puzzlesSolved,
+      player: publicPlayer(request.player)
+    });
+  } catch (error) {
+    console.error('Puzzle completion could not be saved:', error);
+    return response.status(500).json({ error: 'Puzzle progress could not be saved. The app will retry.' });
+  }
+});
 app.get('/api/leaderboard', (request, response) => {
   const allPlayers = Object.values(store.players);
   // Guest sessions can play, but only verified account types enter public rankings.
